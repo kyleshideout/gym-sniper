@@ -1,0 +1,998 @@
+#!/usr/bin/env python3
+"""
+Gym Squash Court Reservation Script - SNIPE MODE
+=================================================
+Configured for ClubSport San Ramon - Squash Courts
+Slots open at midnight, 3 days in advance.
+
+Configuration: Edit config.json to set your preferences
+
+Usage:
+    python3 reserve_squash.py --inspect     # See page elements
+    python3 reserve_squash.py --book        # Test booking flow
+    python3 reserve_squash.py --snipe       # Wait for midnight & book
+    python3 reserve_squash.py --daemon      # Run nightly auto-snipe
+"""
+
+import os
+import sys
+import json
+import argparse
+import logging
+import threading
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Optional
+import time
+
+try:
+    from playwright.sync_api import sync_playwright, Page, Browser, TimeoutError as PlaywrightTimeout
+    from dotenv import load_dotenv
+    import schedule
+except ImportError as e:
+    print(f"\n❌ Missing dependency: {e}")
+    print("\n📦 Install dependencies with:")
+    print("   pip install -r requirements.txt")
+    print("   python3 -m playwright install chromium")
+    sys.exit(1)
+
+# Load environment variables from .env file
+load_dotenv()
+
+# ============================================================================
+# LOAD CONFIGURATION
+# ============================================================================
+
+def load_config():
+    """Load configuration from config.json file."""
+    config_path = Path(__file__).parent / "config.json"
+    
+    if not config_path.exists():
+        print(f"\n❌ Config file not found: {config_path}")
+        print("   Please create config.json with your preferences.")
+        sys.exit(1)
+    
+    with open(config_path, "r") as f:
+        user_config = json.load(f)
+    
+    # Build the CONFIG dict from user config
+    config = {
+        # Credentials from .env
+        "username": os.getenv("GYM_USERNAME", ""),
+        "password": os.getenv("GYM_PASSWORD", ""),
+        
+        # Club settings
+        "login_url": user_config["club"]["login_url"],
+        "club_name": user_config["club"]["name"],
+        
+        # Booking settings
+        "activity": user_config["booking"]["activity"],
+        "duration": user_config["booking"]["duration"],
+        "days_in_advance": user_config["booking"]["days_in_advance"],
+        
+        # Courts
+        "courts": user_config["courts"],
+        
+        # Schedule (per-day configuration)
+        "schedule": user_config["schedule"],
+        
+        # Snipe settings
+        "snipe": user_config["snipe"],
+        
+        # Browser settings
+        "headless": user_config["browser"]["headless"],
+        "slow_motion": user_config["browser"]["slow_motion"],
+        "timeout": user_config["browser"]["timeout"],
+    }
+    
+    return config
+
+def load_users(base_config: dict) -> list:
+    """Load multi-user configurations from config.json 'users' array + .env credentials.
+
+    Each user gets a fully merged config dict with their credentials and any
+    per-user overrides for schedule, courts, and booking settings.
+
+    Falls back to single-user mode if no 'users' key in config.
+    """
+    config_path = Path(__file__).parent / "config.json"
+    with open(config_path, "r") as f:
+        user_config = json.load(f)
+
+    users_list = user_config.get("users", None)
+
+    if not users_list:
+        # Legacy single-user mode
+        if not base_config["username"] or not base_config["password"]:
+            return []
+        return [{"name": "Default", "config": base_config}]
+
+    users = []
+    for user_entry in users_list:
+        user_id = user_entry["id"]
+        user_name = user_entry["name"]
+
+        # Load credentials from .env: GYM_USER_{id}_USERNAME / GYM_USER_{id}_PASSWORD
+        username = os.getenv(f"GYM_USER_{user_id}_USERNAME", "")
+        password = os.getenv(f"GYM_USER_{user_id}_PASSWORD", "")
+
+        if not username or not password:
+            print(f"\n⚠ User '{user_name}' (id={user_id}): missing credentials in .env")
+            print(f"   Set GYM_USER_{user_id}_USERNAME and GYM_USER_{user_id}_PASSWORD")
+            continue
+
+        # Start with a copy of the base config
+        merged = {**base_config, "username": username, "password": password}
+
+        # Apply per-user overrides if present
+        if "schedule" in user_entry:
+            merged["schedule"] = user_entry["schedule"]
+        if "courts" in user_entry:
+            merged["courts"] = user_entry["courts"]
+        if "booking" in user_entry:
+            merged["activity"] = user_entry["booking"].get("activity", merged["activity"])
+            merged["duration"] = user_entry["booking"].get("duration", merged["duration"])
+            merged["days_in_advance"] = user_entry["booking"].get("days_in_advance", merged["days_in_advance"])
+
+        users.append({"name": user_name, "config": merged})
+
+    return users
+
+
+CONFIG = load_config()
+USERS = load_users(CONFIG)
+
+# ============================================================================
+# LOGGING SETUP
+# ============================================================================
+
+Path("screenshots").mkdir(exist_ok=True)
+Path("logs").mkdir(exist_ok=True)
+
+log_filename = f"logs/gym_{datetime.now().strftime('%Y%m%d')}.log"
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler(log_filename),
+        logging.StreamHandler()
+    ]
+)
+logger = logging.getLogger(__name__)
+
+# ============================================================================
+# MAIN AUTOMATION CLASS
+# ============================================================================
+
+class GymReservation:
+    def __init__(self, config: dict, headless: bool = None, user_label: str = ""):
+        self.config = config
+        self.headless = headless if headless is not None else config.get("headless", False)
+        self.browser: Optional[Browser] = None
+        self.page: Optional[Page] = None
+        self.playwright = None
+        self.user_label = user_label
+        self.log_prefix = f"[{user_label}] " if user_label else ""
+        # Per-user screenshot directory
+        if user_label:
+            self.screenshot_dir = Path("screenshots") / user_label
+        else:
+            self.screenshot_dir = Path("screenshots")
+        self.screenshot_dir.mkdir(parents=True, exist_ok=True)
+    
+    def __enter__(self):
+        self.start()
+        return self
+    
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.stop()
+    
+    def start(self):
+        """Initialize browser and page."""
+        self.playwright = sync_playwright().start()
+        self.browser = self.playwright.chromium.launch(
+            headless=self.headless,
+            slow_mo=self.config.get("slow_motion", 0)
+        )
+        self.page = self.browser.new_page()
+        self.page.set_default_timeout(self.config.get("timeout", 30000))
+        logger.info(f"{self.log_prefix}✓ Browser started")
+
+    def stop(self):
+        """Clean up browser resources."""
+        if self.browser:
+            self.browser.close()
+        if self.playwright:
+            self.playwright.stop()
+        logger.info(f"{self.log_prefix}✓ Browser closed")
+    
+    def get_next_midnight(self) -> datetime:
+        """Get the next midnight timestamp."""
+        now = datetime.now()
+        tomorrow = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        return tomorrow
+    
+    def get_target_date(self, for_snipe: bool = False) -> datetime:
+        """Get the date we're trying to book.
+        
+        Args:
+            for_snipe: If True, calculates based on snipe timing (before/after midnight)
+        
+        Logic:
+            - Before midnight (e.g., 11:59 PM): target = today + 4 days
+            - After midnight (e.g., 12:01 AM): target = today + 3 days
+            
+        This is because slots open AT midnight, so:
+            - At 11:59 PM on Feb 1, we're waiting for Feb 5 slots (Feb 1 + 4)
+            - At 12:01 AM on Feb 2, Feb 5 slots are now open (Feb 2 + 3)
+        """
+        now = datetime.now()
+        base_days = self.config.get("days_in_advance", 3)
+        
+        if for_snipe:
+            # Before midnight: add extra day since we're targeting tomorrow's midnight
+            if now.hour >= 12:  # PM hours (12:00 PM to 11:59 PM)
+                return now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=base_days + 1)
+            else:  # AM hours (12:00 AM to 11:59 AM) - after midnight
+                return now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=base_days)
+        else:
+            # For regular booking, just use current date + days_in_advance
+            return now + timedelta(days=base_days)
+    
+    def get_preferred_times_for_day(self, day_name: str) -> list:
+        """Get the preferred times for a specific day from config."""
+        schedule = self.config.get("schedule", {})
+        day_config = schedule.get(day_name, {})
+        return day_config.get("times", [])
+    
+    def is_day_enabled(self, day_name: str) -> bool:
+        """Check if booking is enabled for a specific day."""
+        schedule = self.config.get("schedule", {})
+        day_config = schedule.get(day_name, {})
+        return day_config.get("enabled", False)
+    
+    def wait_until(self, target_time: datetime, action_name: str = "target"):
+        """Precision wait until a specific time."""
+        while True:
+            now = datetime.now()
+            remaining = (target_time - now).total_seconds()
+
+            if remaining <= 0:
+                break
+
+            if remaining > 60:
+                logger.info(f"{self.log_prefix}⏳ {action_name}: {remaining:.0f}s remaining")
+                time.sleep(30)
+            elif remaining > 10:
+                logger.info(f"{self.log_prefix}⏳ {action_name}: {remaining:.0f}s remaining")
+                time.sleep(5)
+            elif remaining > 1:
+                logger.info(f"{self.log_prefix}⏳ {action_name}: {remaining:.1f}s remaining")
+                time.sleep(0.5)
+            else:
+                while datetime.now() < target_time:
+                    time.sleep(0.01)
+                break
+
+        logger.info(f"{self.log_prefix}✓ {action_name} time reached!")
+    
+    def login(self) -> bool:
+        """Navigate to login page and authenticate."""
+        try:
+            logger.info(f"{self.log_prefix}🌐 Navigating to {self.config['login_url']}")
+            self.page.goto(self.config['login_url'])
+            self.page.wait_for_load_state("networkidle")
+            time.sleep(2)
+
+            self.page.screenshot(path=str(self.screenshot_dir / "01_login_page.png"))
+
+            # Fill username
+            logger.info(f"{self.log_prefix}📝 Entering username...")
+            self.page.fill("input[name='username']", self.config["username"])
+
+            # Fill password
+            logger.info(f"{self.log_prefix}📝 Entering password...")
+            self.page.fill("input[name='password']", self.config["password"])
+
+            self.page.screenshot(path=str(self.screenshot_dir / "02_credentials_entered.png"))
+
+            # Click login
+            logger.info(f"{self.log_prefix}🔐 Clicking login...")
+            self.page.click("text=Login")
+
+            self.page.wait_for_load_state("networkidle")
+            time.sleep(2)
+
+            self.page.screenshot(path=str(self.screenshot_dir / "03_after_login.png"))
+
+            # Verify login success
+            if "/home" in self.page.url or "login" not in self.page.url.lower():
+                logger.info(f"{self.log_prefix}✅ Login successful!")
+                return True
+            else:
+                logger.error(f"{self.log_prefix}❌ Login failed - still on login page")
+                return False
+
+        except Exception as e:
+            logger.error(f"{self.log_prefix}❌ Login error: {e}")
+            self.page.screenshot(path=str(self.screenshot_dir / "error_login.png"))
+            return False
+    
+    def open_booking_form(self) -> bool:
+        """Click 'book appointment' button to open booking form."""
+        try:
+            logger.info(f"{self.log_prefix}📅 Opening booking form...")
+
+            # Wait for the page to fully load
+            time.sleep(2)
+
+            # Use the specific button class to avoid matching the nav menu item
+            # The button has class 'at-widget-bookappointment'
+            button_selector = "button.at-widget-bookappointment"
+
+            try:
+                self.page.wait_for_selector(button_selector, timeout=10000)
+                self.page.click(button_selector)
+            except:
+                # Fallback: try clicking by text, but use the button specifically
+                logger.info(f"{self.log_prefix}   Trying alternate selector...")
+                self.page.click("button:has-text('book appointment')")
+
+            time.sleep(2)
+            self.page.screenshot(path=str(self.screenshot_dir / "04_booking_form.png"))
+            logger.info(f"{self.log_prefix}✓ Booking form opened")
+            return True
+
+        except Exception as e:
+            logger.error(f"{self.log_prefix}❌ Could not open booking form: {e}")
+            self.page.screenshot(path=str(self.screenshot_dir / "error_booking_form.png"))
+            return False
+    
+    def fill_booking_form(self) -> bool:
+        """Fill in the booking form dropdowns."""
+        try:
+            logger.info(f"{self.log_prefix}📋 Filling booking form...")
+
+            # Select Club
+            logger.info(f"{self.log_prefix}   Selecting club: {self.config['club_name']}")
+            self.page.select_option("select[name='clubSelect']", label=self.config['club_name'])
+            time.sleep(1)
+
+            # Select Activity
+            logger.info(f"{self.log_prefix}   Selecting activity: {self.config['activity']}")
+            self.page.select_option("select[name='bookableItemCategory']", label=self.config['activity'])
+            time.sleep(1)
+
+            # Select Duration
+            logger.info(f"{self.log_prefix}   Selecting duration: {self.config['duration']}")
+            self.page.select_option("select[name='bookableItem']", label=self.config['duration'])
+            time.sleep(1)
+
+            self.page.screenshot(path=str(self.screenshot_dir / "05_form_filled.png"))
+            logger.info(f"{self.log_prefix}✓ Booking form filled")
+            return True
+
+        except Exception as e:
+            logger.error(f"{self.log_prefix}❌ Error filling form: {e}")
+            self.page.screenshot(path=str(self.screenshot_dir / "error_form.png"))
+            return False
+    
+    def navigate_to_date(self, target_date: datetime) -> bool:
+        """Navigate to the target date using the date picker."""
+        try:
+            logger.info(f"{self.log_prefix}📅 Navigating to date: {target_date.strftime('%A, %B %d, %Y')}")
+
+            # Wait for the date display to appear
+            time.sleep(1)
+
+            # Get current displayed date and calculate days to advance
+            max_clicks = 10  # Safety limit
+            clicks = 0
+
+            while clicks < max_clicks:
+                # Check current date displayed
+                date_button = self.page.locator("button:has(i.fa-calendar)")
+                date_text = date_button.text_content()
+                logger.info(f"{self.log_prefix}   Current date shown: {date_text}")
+
+                # Parse the displayed date
+                # Format: "Wednesday, February 4, 2026"
+                try:
+                    # Extract just the date part after the icon
+                    displayed_date_str = date_text.strip()
+                    displayed_date = datetime.strptime(displayed_date_str, "%A, %B %d, %Y")
+
+                    if displayed_date.date() >= target_date.date():
+                        logger.info(f"{self.log_prefix}✓ Reached target date!")
+                        break
+                except ValueError:
+                    logger.warning(f"{self.log_prefix}   Could not parse date: {date_text}")
+
+                # Click next day button
+                next_button = self.page.locator("button:has(i.fa-chevron-right)")
+                next_button.click()
+                time.sleep(0.5)
+                clicks += 1
+
+            self.page.screenshot(path=str(self.screenshot_dir / "06_date_selected.png"))
+            return True
+
+        except Exception as e:
+            logger.error(f"{self.log_prefix}❌ Error navigating to date: {e}")
+            self.page.screenshot(path=str(self.screenshot_dir / "error_date.png"))
+            return False
+    
+    def find_and_click_time_slot(self, preferred_times: list, skip_slots: list = None) -> Optional[str]:
+        """Find an available time slot and click it.
+
+        Priority: For each time, try Court 1, then Court 2, then Court 3.
+        Example: 6 PM Court 1 -> 6 PM Court 2 -> 6 PM Court 3 -> 7 PM Court 1 -> ...
+
+        Args:
+            preferred_times: List of times to try in order
+            skip_slots: List of "time - court" strings to skip (already tried and failed)
+        """
+        try:
+            if skip_slots is None:
+                skip_slots = []
+
+            logger.info(f"{self.log_prefix}🔍 Looking for available times: {preferred_times}")
+            courts = self.config.get("courts", ["Squash Court 1", "Squash Court 2", "Squash Court 3"])
+            logger.info(f"{self.log_prefix}   Courts priority: {courts}")
+            if skip_slots:
+                logger.info(f"{self.log_prefix}   Skipping failed slots: {skip_slots}")
+
+            # Wait for time slots to load
+            time.sleep(2)
+
+            # Check for "no availability" message first
+            no_availability_selector = "div.alert-warning:has-text('no availability')"
+            try:
+                no_availability = self.page.locator(no_availability_selector)
+                if no_availability.is_visible(timeout=1000):
+                    logger.warning(f"{self.log_prefix}⚠ No availability for the selected day (booking not open yet)")
+                    self.page.screenshot(path=str(self.screenshot_dir / "no_availability.png"))
+                    return None
+            except:
+                pass  # No warning message, continue looking for slots
+
+            # For each preferred time, try each court in order
+            for time_slot in preferred_times:
+                for court in courts:
+                    slot_id = f"{time_slot} - {court}"
+
+                    # Skip slots that already failed
+                    if slot_id in skip_slots:
+                        logger.info(f"{self.log_prefix}   {slot_id} - skipping (already tried)")
+                        continue
+
+                    try:
+                        # Find the court section by its heading
+                        court_section = self.page.locator(f"div.card-time-box:has(strong:text-is('{court}'))")
+
+                        if not court_section.is_visible(timeout=1000):
+                            logger.info(f"{self.log_prefix}   {court} section not found")
+                            continue
+
+                        # Within this court section, find the time slot button
+                        slot_button = court_section.locator(f"button.at-timeSlot:has-text('{time_slot}')")
+
+                        if slot_button.is_visible(timeout=1000):
+                            logger.info(f"{self.log_prefix}✓ Found: {time_slot} on {court}")
+                            slot_button.click()
+                            time.sleep(1)
+                            self.page.screenshot(path=str(self.screenshot_dir / "07_slot_clicked.png"))
+                            return slot_id
+                        else:
+                            logger.info(f"{self.log_prefix}   {time_slot} on {court} - not available")
+
+                    except Exception:
+                        logger.info(f"{self.log_prefix}   {time_slot} on {court} - not available")
+                        continue
+
+            logger.warning(f"{self.log_prefix}⚠ No preferred time slots available on any court")
+            self.page.screenshot(path=str(self.screenshot_dir / "no_slots_available.png"))
+            return None
+
+        except Exception as e:
+            logger.error(f"{self.log_prefix}❌ Error finding time slot: {e}")
+            return None
+    
+    def confirm_booking(self) -> str:
+        """Click the BOOK button in the confirmation dialog.
+
+        Returns:
+            'success' - booking confirmed
+            'error' - booking failed, should try next slot
+            'failure' - unexpected error
+        """
+        try:
+            logger.info(f"{self.log_prefix}📋 Confirming booking...")
+
+            # Wait for the swal2 confirmation dialog
+            self.page.wait_for_selector(".swal2-popup", timeout=5000)
+            time.sleep(1)
+
+            self.page.screenshot(path=str(self.screenshot_dir / "08_confirmation_dialog.png"))
+
+            # Click the BOOK button (or OK if it's an error)
+            confirm_button = self.page.locator("button.swal2-confirm")
+            confirm_button.click()
+
+            time.sleep(2)
+
+            # Check if an error dialog appeared
+            try:
+                error_dialog = self.page.locator(".swal2-icon-error")
+                if error_dialog.is_visible(timeout=2000):
+                    logger.warning(f"{self.log_prefix}⚠ Booking error: 'An error occurred - please try again'")
+                    self.page.screenshot(path=str(self.screenshot_dir / "booking_error.png"))
+
+                    # Click OK to dismiss the error
+                    ok_button = self.page.locator("button.swal2-confirm")
+                    if ok_button.is_visible():
+                        ok_button.click()
+                        time.sleep(1)
+
+                    return "error"
+            except:
+                pass
+
+            # Check for success - no error dialog means success
+            self.page.screenshot(path=str(self.screenshot_dir / "09_booking_complete.png"))
+            logger.info(f"{self.log_prefix}🎉 BOOKING CONFIRMED!")
+            return "success"
+
+        except Exception as e:
+            logger.error(f"{self.log_prefix}❌ Error confirming booking: {e}")
+            self.page.screenshot(path=str(self.screenshot_dir / "error_confirm.png"))
+            return "failure"
+    
+    def run_booking_attempt(self) -> bool:
+        """Execute a complete booking attempt (immediate, for testing)."""
+        try:
+            target_date = self.get_target_date(for_snipe=False)
+            target_day = target_date.strftime("%A")
+
+            if not self.is_day_enabled(target_day):
+                logger.info(f"{self.log_prefix}⚠ {target_day} is not enabled in config, skipping")
+                return False
+
+            # Get preferred times for this day
+            preferred_times = self.get_preferred_times_for_day(target_day)
+            if not preferred_times:
+                logger.info(f"{self.log_prefix}⚠ No preferred times configured for {target_day}")
+                return False
+
+            logger.info(f"{self.log_prefix}📅 Attempting booking for {target_date.strftime('%A, %B %d, %Y')}")
+            logger.info(f"{self.log_prefix}   Preferred times: {preferred_times}")
+
+            if not self.login():
+                return False
+
+            if not self.open_booking_form():
+                return False
+
+            if not self.fill_booking_form():
+                return False
+
+            if not self.navigate_to_date(target_date):
+                return False
+
+            # Try slots, keeping track of failed ones
+            failed_slots = []
+            max_slot_attempts = 10  # Prevent infinite loop
+
+            for _ in range(max_slot_attempts):
+                slot = self.find_and_click_time_slot(preferred_times, skip_slots=failed_slots)
+                if not slot:
+                    logger.warning(f"{self.log_prefix}⚠ No more slots available to try")
+                    return False
+
+                result = self.confirm_booking()
+
+                if result == "success":
+                    logger.info(f"{self.log_prefix}🎉 Successfully booked: {slot}")
+                    return True
+                elif result == "error":
+                    logger.warning(f"{self.log_prefix}⚠ Slot {slot} failed, trying next...")
+                    failed_slots.append(slot)
+                    time.sleep(1)
+                    continue
+                else:
+                    logger.error(f"{self.log_prefix}❌ Unexpected failure during booking")
+                    return False
+
+            logger.error(f"{self.log_prefix}❌ Exhausted all slot attempts")
+            return False
+
+        except Exception as e:
+            logger.error(f"{self.log_prefix}❌ Booking attempt failed: {e}")
+            return False
+    
+    def snipe_booking(self) -> bool:
+        """SNIPE MODE: Precision booking at exactly midnight."""
+        snipe_config = self.config.get("snipe", {})
+        pre_login = snipe_config.get("pre_login_seconds", 55)
+        pre_navigate = snipe_config.get("pre_navigate_seconds", 15)
+        retry_attempts = snipe_config.get("retry_attempts", 5)
+        retry_delay_ms = snipe_config.get("retry_delay_ms", 500)
+
+        next_midnight = self.get_next_midnight()
+        target_date = self.get_target_date(for_snipe=True)
+        target_day = target_date.strftime("%A")
+
+        now = datetime.now()
+        days_in_advance = self.config.get("days_in_advance", 3)
+        if now.hour >= 12:
+            logger.info(f"{self.log_prefix}📅 Pre-midnight mode: today + {days_in_advance + 1} days = {target_date.strftime('%Y-%m-%d')}")
+        else:
+            logger.info(f"{self.log_prefix}📅 Post-midnight mode: today + {days_in_advance} days = {target_date.strftime('%Y-%m-%d')}")
+
+        if not self.is_day_enabled(target_day):
+            logger.info(f"{self.log_prefix}⚠ {target_day} is not enabled in config, skipping")
+            return False
+
+        # Get preferred times for this day
+        preferred_times = self.get_preferred_times_for_day(target_day)
+        if not preferred_times:
+            logger.info(f"{self.log_prefix}⚠ No preferred times configured for {target_day}")
+            return False
+
+        login_time = next_midnight - timedelta(seconds=pre_login)
+        navigate_time = next_midnight - timedelta(seconds=pre_navigate)
+
+        logger.info(f"{self.log_prefix}" + "=" * 60)
+        logger.info(f"{self.log_prefix}🎯 SNIPE MODE ACTIVATED")
+        logger.info(f"{self.log_prefix}" + "=" * 60)
+        logger.info(f"{self.log_prefix}   Target: {target_date.strftime('%A, %B %d, %Y')}")
+        logger.info(f"{self.log_prefix}   Times:  {preferred_times}")
+        logger.info(f"{self.log_prefix}   Courts: {self.config.get('courts', [])}")
+        logger.info(f"{self.log_prefix}   Midnight: {next_midnight.strftime('%H:%M:%S')}")
+        logger.info(f"{self.log_prefix}   Login at: {login_time.strftime('%H:%M:%S')}")
+        logger.info(f"{self.log_prefix}" + "=" * 60)
+
+        # Phase 1: Wait and login
+        self.wait_until(login_time, "LOGIN")
+        if not self.login():
+            return False
+
+        # Phase 2: Open booking form and fill it
+        if not self.open_booking_form():
+            return False
+
+        if not self.fill_booking_form():
+            return False
+
+        # Phase 3: Wait until closer to midnight, then navigate to date
+        self.wait_until(navigate_time, "NAVIGATE")
+
+        # Navigate to target date
+        if not self.navigate_to_date(target_date):
+            return False
+
+        self.page.screenshot(path=str(self.screenshot_dir / "snipe_ready.png"))
+        logger.info(f"{self.log_prefix}📸 In position, waiting for midnight...")
+
+        # Phase 4: Wait for exact midnight
+        self.wait_until(next_midnight, "🕛 MIDNIGHT")
+
+        # Phase 5: Rapid booking attempts
+        logger.info(f"{self.log_prefix}🚀 GO GO GO!")
+
+        failed_slots = []  # Track slots that returned errors
+
+        for attempt in range(retry_attempts):
+            logger.info(f"{self.log_prefix}   Attempt {attempt + 1}/{retry_attempts}")
+
+            if attempt > 0:
+                # Refresh the page to get updated availability
+                logger.info(f"{self.log_prefix}   Refreshing page...")
+                self.page.reload()
+                self.page.wait_for_load_state("networkidle")
+                time.sleep(1)
+                # Re-fill the form after reload
+                self.fill_booking_form()
+                time.sleep(1)
+                self.navigate_to_date(target_date)
+                time.sleep(1)
+
+            # Check for "no availability" message - slots may not be open yet
+            no_availability_selector = "div.alert-warning:has-text('no availability')"
+            try:
+                no_availability = self.page.locator(no_availability_selector)
+                if no_availability.is_visible(timeout=1000):
+                    logger.info(f"{self.log_prefix}   ⏳ Slots not open yet, waiting...")
+                    time.sleep(retry_delay_ms / 1000)
+                    continue
+            except:
+                pass
+
+            # Try to find and book a slot (skipping previously failed ones)
+            slot = self.find_and_click_time_slot(preferred_times, skip_slots=failed_slots)
+
+            if slot:
+                result = self.confirm_booking()
+
+                if result == "success":
+                    logger.info(f"{self.log_prefix}🎉 SUCCESS! Booked {target_date.strftime('%A %Y-%m-%d')} at {slot}")
+                    self.page.screenshot(path=str(self.screenshot_dir / "snipe_success.png"))
+                    return True
+                elif result == "error":
+                    logger.warning(f"{self.log_prefix}⚠ Slot {slot} failed with error, trying next slot...")
+                    failed_slots.append(slot)
+                    # Don't count this as a full attempt - immediately try next slot
+                    continue
+
+            time.sleep(retry_delay_ms / 1000)
+
+        logger.error(f"{self.log_prefix}❌ Snipe failed - no slots secured")
+        self.page.screenshot(path=str(self.screenshot_dir / "snipe_failed.png"))
+        return False
+    
+    def inspect_page(self):
+        """Interactive mode to help identify page elements."""
+        logger.info("=" * 60)
+        logger.info("🔍 INSPECT MODE")
+        logger.info("=" * 60)
+
+        self.page.goto(self.config['login_url'])
+        self.page.wait_for_load_state("networkidle")
+        time.sleep(3)
+
+        logger.info(f"\n📍 Current URL: {self.page.url}")
+        logger.info(f"📄 Page title: {self.page.title()}")
+
+        with open("page_source.html", "w", encoding="utf-8") as f:
+            f.write(self.page.content())
+        logger.info("\n💾 Page source saved to: page_source.html")
+
+        inputs = self.page.locator("input").all()
+        logger.info(f"\n📝 INPUT FIELDS ({len(inputs)} found):")
+        logger.info("-" * 40)
+        for i, inp in enumerate(inputs):
+            try:
+                attrs = {
+                    "type": inp.get_attribute("type") or "text",
+                    "name": inp.get_attribute("name") or "",
+                    "id": inp.get_attribute("id") or "",
+                    "placeholder": inp.get_attribute("placeholder") or "",
+                }
+                logger.info(f"  {i+1}. type='{attrs['type']}' name='{attrs['name']}' id='{attrs['id']}' placeholder='{attrs['placeholder']}'")
+            except:
+                pass
+
+        buttons = self.page.locator("button, input[type='submit']").all()
+        logger.info(f"\n🔘 BUTTONS ({len(buttons)} found):")
+        logger.info("-" * 40)
+        for i, btn in enumerate(buttons):
+            try:
+                text = (btn.text_content() or btn.get_attribute("value") or "").strip()
+                logger.info(f"  {i+1}. '{text}'")
+            except:
+                pass
+
+        links = self.page.locator("a").all()
+        logger.info(f"\n🔗 LINKS ({len(links)} found):")
+        logger.info("-" * 40)
+        for i, link in enumerate(links[:15]):
+            try:
+                text = (link.text_content() or "").strip()[:30]
+                href = (link.get_attribute("href") or "")[:50]
+                if text:
+                    logger.info(f"  {i+1}. '{text}' -> {href}")
+            except:
+                pass
+
+        self.page.screenshot(path=str(self.screenshot_dir / "inspect.png"))
+        logger.info(f"\n📸 Screenshot saved to: {self.screenshot_dir / 'inspect.png'}")
+
+        logger.info("\n" + "=" * 60)
+        logger.info("Browser will stay open. Press Enter to close...")
+        logger.info("=" * 60)
+        input()
+
+
+def run_multi_user(users: list, headless: bool, mode: str) -> dict:
+    """Launch booking/snipe for all users concurrently using threads.
+
+    Args:
+        users: List of user dicts from load_users()
+        headless: Whether to run browsers headless
+        mode: 'snipe' or 'book'
+
+    Returns:
+        Dict of {user_name: bool} results
+    """
+    if len(users) == 1:
+        # Single user - no threading needed
+        user = users[0]
+        with GymReservation(user["config"], headless=headless, user_label=user["name"]) as gym:
+            if mode == "snipe":
+                success = gym.snipe_booking()
+            else:
+                success = gym.run_booking_attempt()
+        return {user["name"]: success}
+
+    logger.info(f"👥 Launching {len(users)} users concurrently...")
+    for u in users:
+        logger.info(f"   - {u['name']}")
+
+    results = {}
+    lock = threading.Lock()
+
+    def run_for_user(user):
+        try:
+            with GymReservation(user["config"], headless=headless, user_label=user["name"]) as gym:
+                if mode == "snipe":
+                    success = gym.snipe_booking()
+                else:
+                    success = gym.run_booking_attempt()
+            with lock:
+                results[user["name"]] = success
+        except Exception as e:
+            logger.error(f"[{user['name']}] ❌ Thread error: {e}")
+            with lock:
+                results[user["name"]] = False
+
+    threads = []
+    for user in users:
+        t = threading.Thread(target=run_for_user, args=(user,), name=f"sniper-{user['name']}")
+        threads.append(t)
+        t.start()
+
+    for t in threads:
+        t.join()
+
+    # Summary
+    logger.info("=" * 60)
+    logger.info("📊 RESULTS SUMMARY")
+    logger.info("=" * 60)
+    all_success = True
+    for name, success in results.items():
+        status = "✅ SUCCESS" if success else "❌ FAILED"
+        logger.info(f"   {name}: {status}")
+        if not success:
+            all_success = False
+    logger.info("=" * 60)
+
+    return results
+
+
+def run_scheduled_snipe():
+    """Run a snipe attempt for all users (called by scheduler)."""
+    logger.info("⏰ Scheduled snipe triggered")
+    # Reload config in case it was changed
+    global CONFIG, USERS
+    CONFIG = load_config()
+    USERS = load_users(CONFIG)
+
+    if not USERS:
+        logger.error("❌ No users configured with valid credentials")
+        return
+
+    run_multi_user(USERS, headless=CONFIG.get("headless", False), mode="snipe")
+
+
+def show_config():
+    """Display current configuration."""
+    print("\n" + "=" * 60)
+    print("📋 CURRENT CONFIGURATION (from config.json)")
+    print("=" * 60)
+    print(f"\n🏢 Club: {CONFIG['club_name']}")
+    print(f"🔗 URL:  {CONFIG['login_url']}")
+
+    print(f"\n👥 Users: {len(USERS)} configured")
+    print("-" * 40)
+    for user in USERS:
+        uc = user["config"]
+        print(f"   - {user['name']} ({uc['username']})")
+
+    print(f"\n🎾 Global Defaults:")
+    print(f"   Activity: {CONFIG['activity']}")
+    print(f"   Duration: {CONFIG['duration']}")
+    print(f"   Days in advance: {CONFIG['days_in_advance']}")
+    print(f"   Courts: {', '.join(CONFIG['courts'])}")
+
+    for user in USERS:
+        uc = user["config"]
+        print(f"\n📆 Schedule for {user['name']}:")
+        print("-" * 40)
+        print(f"   Courts: {', '.join(uc['courts'])}")
+        for day, settings in uc['schedule'].items():
+            status = "✓" if settings['enabled'] else "✗"
+            times = ", ".join(settings['times']) if settings['times'] else "None"
+            print(f"   {status} {day}: {times}")
+
+    print("\n" + "=" * 60)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="🎾 ClubSport Squash Court Sniper (Multi-User)",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  python3 reserve_squash.py --config     # Show current config
+  python3 reserve_squash.py --inspect    # See page elements
+  python3 reserve_squash.py --book       # Test booking now (all users)
+  python3 reserve_squash.py --snipe      # Wait for midnight & book (all users)
+  python3 reserve_squash.py --daemon     # Run nightly auto-snipe (all users)
+        """
+    )
+    parser.add_argument("--config", action="store_true", help="Show current configuration")
+    parser.add_argument("--inspect", action="store_true", help="Inspect page elements")
+    parser.add_argument("--book", action="store_true", help="Attempt booking now (all users)")
+    parser.add_argument("--snipe", action="store_true", help="Wait for midnight & book (all users)")
+    parser.add_argument("--daemon", action="store_true", help="Run nightly auto-snipe (all users)")
+    parser.add_argument("--headless", action="store_true", help="Hide browser window")
+    args = parser.parse_args()
+
+    if args.config:
+        show_config()
+        return
+
+    # Check that we have at least one user with credentials
+    if not USERS:
+        print("\n" + "=" * 60)
+        print("❌ NO USERS WITH VALID CREDENTIALS")
+        print("=" * 60)
+        print("\nOption 1 (Multi-user): Add a 'users' array to config.json and set")
+        print("  GYM_USER_{id}_USERNAME / GYM_USER_{id}_PASSWORD in .env")
+        print("\nOption 2 (Single-user): Remove 'users' from config.json and set")
+        print("  GYM_USERNAME / GYM_PASSWORD in .env")
+        print("\n" + "=" * 60)
+        sys.exit(1)
+
+    if args.inspect:
+        # Inspect stays single-user (interactive debug tool) — uses first user
+        first_user = USERS[0]
+        with GymReservation(first_user["config"], headless=False, user_label=first_user["name"]) as gym:
+            gym.inspect_page()
+
+    elif args.snipe:
+        logger.info(f"🎯 Starting SNIPE mode for {len(USERS)} user(s)...")
+        now = datetime.now()
+        days_in_advance = CONFIG.get("days_in_advance", 3)
+        if now.hour >= 12:
+            target = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=days_in_advance + 1)
+            logger.info(f"   Pre-midnight: will book for {target.strftime('%A, %B %d, %Y')} (today + {days_in_advance + 1})")
+        else:
+            target = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=days_in_advance)
+            logger.info(f"   Post-midnight: will book for {target.strftime('%A, %B %d, %Y')} (today + {days_in_advance})")
+
+        results = run_multi_user(USERS, headless=args.headless, mode="snipe")
+        all_success = all(results.values())
+        sys.exit(0 if all_success else 1)
+
+    elif args.book:
+        logger.info(f"📅 Testing booking flow for {len(USERS)} user(s)...")
+        results = run_multi_user(USERS, headless=args.headless, mode="book")
+        all_success = all(results.values())
+        sys.exit(0 if all_success else 1)
+
+    elif args.daemon:
+        daemon_time = CONFIG["snipe"].get("daemon_start_time", "23:59:00")
+        logger.info(f"🤖 Starting DAEMON mode (nightly snipe at {daemon_time}) for {len(USERS)} user(s)")
+        schedule.every().day.at(daemon_time).do(run_scheduled_snipe)
+
+        days_in_advance = CONFIG.get("days_in_advance", 3)
+        logger.info(f"   Booking logic: pre-midnight = today + {days_in_advance + 1} days, post-midnight = today + {days_in_advance} days")
+        logger.info("   Press Ctrl+C to stop")
+
+        # Show current config
+        show_config()
+
+        try:
+            while True:
+                schedule.run_pending()
+                time.sleep(1)
+        except KeyboardInterrupt:
+            logger.info("Daemon stopped")
+
+    else:
+        parser.print_help()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,70 @@
+{
+  "club": {
+    "name": "CLUBSPORT OF SAN RAMON",
+    "login_url": "https://www.ourclublogin.com/login/500046"
+  },
+
+  "booking": {
+    "activity": "BOOK CSSR COURT-SQUASH",
+    "duration": "SQUASH 60 MIN",
+    "days_in_advance": 3
+  },
+
+  "courts": [
+    "Squash Court 1",
+    "Squash Court 2",
+    "Squash Court 3"
+  ],
+
+  "schedule": {
+    "Monday": {
+      "enabled": true,
+      "times": ["7:00 PM", "6:00 PM", "8:00 PM", "5:00 PM", "9:00 PM"]
+    },
+    "Tuesday": {
+      "enabled": true,
+      "times": ["7:00 PM", "6:00 PM", "8:00 PM", "5:00 PM", "9:00 PM"]
+    },
+    "Wednesday": {
+      "enabled": true,
+      "times": ["6:00 PM", "7:00 PM", "8:00 PM", "5:00 PM", "9:00 PM"]
+    },
+    "Thursday": {
+      "enabled": true,
+      "times": ["7:00 PM", "6:00 PM", "8:00 PM", "5:00 PM", "9:00 PM"]
+    },
+    "Friday": {
+      "enabled": true,
+      "times": ["7:00 PM", "6:00 PM", "8:00 PM", "5:00 PM", "9:00 PM"]
+    },
+    "Saturday": {
+      "enabled": true,
+      "times": ["7:00 PM", "6:00 PM", "8:00 PM", "5:00 PM", "9:00 PM"]
+    },
+    "Sunday": {
+      "enabled": true,
+      "times": ["11:00 AM", "10:00 AM", "12:00 PM", "9:00 AM"]
+    }
+  },
+
+  "users": [
+    {
+      "id": 1,
+      "name": "Player1"
+    }
+  ],
+
+  "snipe": {
+    "daemon_start_time": "23:59:00",
+    "pre_login_seconds": 55,
+    "pre_navigate_seconds": 15,
+    "retry_attempts": 50,
+    "retry_delay_ms": 1000
+  },
+
+  "browser": {
+    "headless": false,
+    "slow_motion": 50,
+    "timeout": 30000
+  }
+}

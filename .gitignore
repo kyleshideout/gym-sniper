@@ -1,0 +1,26 @@
+# CREDENTIALS - NEVER COMMIT THESE
+.env
+
+# Debug outputs
+screenshots/
+logs/
+page_source.html
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+venv/
+env/
+.venv/
+*.egg-info/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
