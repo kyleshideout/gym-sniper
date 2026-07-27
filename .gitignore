@@ -1,5 +1,7 @@
 # CREDENTIALS - NEVER COMMIT THESE
 .env
+.chrome-profile/
+launch_wrapper.sh
 
 # Debug outputs
 screenshots/

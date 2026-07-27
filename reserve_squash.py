@@ -188,22 +188,57 @@ class GymReservation:
         self.stop()
     
     def start(self):
-        """Initialize browser and page."""
+        """Initialize browser by launching real Chrome and connecting via CDP."""
+        import subprocess as _sp
+        self._chrome_proc = None
         self.playwright = sync_playwright().start()
-        self.browser = self.playwright.chromium.launch(
-            headless=self.headless,
-            slow_mo=self.config.get("slow_motion", 0)
-        )
-        self.page = self.browser.new_page()
+
+        # Launch real Chrome with remote debugging and saved profile
+        chrome_port = 9222
+        user_data_dir = str(Path(__file__).parent / ".chrome-profile")
+        chrome_args = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            f"--remote-debugging-port={chrome_port}",
+            f"--user-data-dir={user_data_dir}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--window-size=1920,1080",
+            "--start-maximized",
+            "about:blank",
+        ]
+        self._chrome_proc = _sp.Popen(chrome_args, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+
+        # Wait for Chrome to be ready, retry CDP connection
+        cdp_url = f"http://127.0.0.1:{chrome_port}"
+        for attempt in range(10):
+            time.sleep(2)
+            try:
+                self.browser = self.playwright.chromium.connect_over_cdp(cdp_url)
+                break
+            except Exception as e:
+                if attempt == 9:
+                    raise RuntimeError(f"Chrome failed to start after 20s: {e}")
+                logger.info(f"{self.log_prefix}⏳ Waiting for Chrome to start (attempt {attempt + 1}/10)...")
+        self.context = self.browser.contexts[0]
+        self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
         self.page.set_default_timeout(self.config.get("timeout", 30000))
         logger.info(f"{self.log_prefix}✓ Browser started")
 
     def stop(self):
         """Clean up browser resources."""
         if self.browser:
-            self.browser.close()
+            try:
+                self.browser.close()
+            except Exception:
+                pass
         if self.playwright:
             self.playwright.stop()
+        if getattr(self, '_chrome_proc', None):
+            self._chrome_proc.terminate()
+            try:
+                self._chrome_proc.wait(timeout=5)
+            except Exception:
+                self._chrome_proc.kill()
         logger.info(f"{self.log_prefix}✓ Browser closed")
     
     def get_next_midnight(self) -> datetime:
@@ -284,17 +319,40 @@ class GymReservation:
             self.page.wait_for_load_state("networkidle")
             time.sleep(2)
 
+            # Wait for reCAPTCHA if present (site may or may not use it)
+            try:
+                self.page.wait_for_selector('iframe[src*="recaptcha"]', state='attached', timeout=5000)
+                time.sleep(3)
+                logger.info(f"{self.log_prefix}✓ reCAPTCHA detected and ready")
+            except Exception:
+                logger.info(f"{self.log_prefix}✓ No reCAPTCHA detected, proceeding")
+
             self.page.screenshot(path=str(self.screenshot_dir / "01_login_page.png"))
 
-            # Fill username
-            logger.info(f"{self.log_prefix}📝 Entering username...")
-            self.page.fill("input[name='username']", self.config["username"])
+            # Click username field to trigger Chrome auto-fill
+            self.page.click("input[name='username']")
+            time.sleep(1)
+            existing_user = self.page.input_value("input[name='username']")
+            existing_pass = self.page.input_value("input[name='password']")
 
-            # Fill password
-            logger.info(f"{self.log_prefix}📝 Entering password...")
-            self.page.fill("input[name='password']", self.config["password"])
+            if existing_user and existing_pass:
+                logger.info(f"{self.log_prefix}🍪 Credentials auto-filled by Chrome ({existing_user})")
+            else:
+                # Clear and type username
+                logger.info(f"{self.log_prefix}📝 Entering username...")
+                self.page.fill("input[name='username']", "")
+                self.page.type("input[name='username']", self.config["username"], delay=80)
+
+                time.sleep(0.5)
+
+                # Clear and type password
+                logger.info(f"{self.log_prefix}📝 Entering password...")
+                self.page.fill("input[name='password']", "")
+                self.page.type("input[name='password']", self.config["password"], delay=80)
 
             self.page.screenshot(path=str(self.screenshot_dir / "02_credentials_entered.png"))
+
+            time.sleep(1)
 
             # Click login
             logger.info(f"{self.log_prefix}🔐 Clicking login...")
@@ -305,8 +363,8 @@ class GymReservation:
 
             self.page.screenshot(path=str(self.screenshot_dir / "03_after_login.png"))
 
-            # Verify login success
-            if "/home" in self.page.url or "login" not in self.page.url.lower():
+            # Verify login success - check for /login/ path (not just "login" in domain)
+            if "/home" in self.page.url or "/login/" not in self.page.url:
                 logger.info(f"{self.log_prefix}✅ Login successful!")
                 return True
             else:
@@ -985,7 +1043,10 @@ Examples:
 
         try:
             while True:
-                schedule.run_pending()
+                try:
+                    schedule.run_pending()
+                except Exception as e:
+                    logger.error(f"Scheduled task failed: {e}", exc_info=True)
                 time.sleep(1)
         except KeyboardInterrupt:
             logger.info("Daemon stopped")

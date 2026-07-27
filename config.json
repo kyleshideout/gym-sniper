@@ -19,27 +19,27 @@
   "schedule": {
     "Monday": {
       "enabled": true,
-      "times": ["7:00 PM", "6:00 PM", "8:00 PM", "5:00 PM", "9:00 PM"]
+      "times": ["6:00 PM", "7:00 PM", "8:00 PM"]
     },
     "Tuesday": {
       "enabled": true,
-      "times": ["7:00 PM", "6:00 PM", "8:00 PM", "5:00 PM", "9:00 PM"]
+      "times": ["6:00 PM", "7:00 PM", "8:00 PM"]
     },
     "Wednesday": {
       "enabled": true,
-      "times": ["6:00 PM", "7:00 PM", "8:00 PM", "5:00 PM", "9:00 PM"]
+      "times": ["6:00 PM", "7:00 PM", "8:00 PM"]
     },
     "Thursday": {
       "enabled": true,
-      "times": ["7:00 PM", "6:00 PM", "8:00 PM", "5:00 PM", "9:00 PM"]
+      "times": ["6:00 PM", "7:00 PM", "8:00 PM"]
     },
     "Friday": {
       "enabled": true,
-      "times": ["7:00 PM", "6:00 PM", "8:00 PM", "5:00 PM", "9:00 PM"]
+      "times": ["6:00 PM", "7:00 PM", "8:00 PM"]
     },
     "Saturday": {
       "enabled": true,
-      "times": ["7:00 PM", "6:00 PM", "8:00 PM", "5:00 PM", "9:00 PM"]
+      "times": ["6:00 PM", "7:00 PM", "8:00 PM"]
     },
     "Sunday": {
       "enabled": true,
@@ -50,7 +50,7 @@
   "users": [
     {
       "id": 1,
-      "name": "Player1"
+      "name": "Suraj"
     }
   ],
 
