@@ -18,6 +18,7 @@ import os
 import sys
 import json
 import argparse
+import contextlib
 import logging
 import threading
 from datetime import datetime, timedelta
@@ -160,6 +161,56 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+
+def rotate_log_file():
+    """Point the file handler at today's log (the daemon runs for weeks)."""
+    global log_filename
+    new_name = f"logs/gym_{datetime.now().strftime('%Y%m%d')}.log"
+    if new_name == log_filename:
+        return
+    root = logging.getLogger()
+    for h in list(root.handlers):
+        if isinstance(h, logging.FileHandler):
+            root.removeHandler(h)
+            h.close()
+    fh = logging.FileHandler(new_name)
+    fh.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
+    root.addHandler(fh)
+    log_filename = new_name
+
+
+def cleanup_old_files(days: int = 7, max_launchd_bytes: int = 1_000_000):
+    """Delete logs/screenshots older than `days`; trim launchd's ever-growing logs."""
+    cutoff = time.time() - days * 86400
+    removed = 0
+    for pattern in ("logs/gym_*.log", "logs/*.out", "screenshots/**/*"):
+        for f in Path(".").glob(pattern):
+            try:
+                if f.is_file() and str(f) != log_filename and f.stat().st_mtime < cutoff:
+                    f.unlink()
+                    removed += 1
+            except OSError as e:
+                logger.warning(f"   Could not remove {f}: {e}")
+    # launchd keeps these open in append mode, so trim in place to the newest part
+    for f in Path("logs").glob("launchd_*.log"):
+        try:
+            if f.stat().st_size > max_launchd_bytes:
+                with open(f, "rb") as fh:
+                    fh.seek(-max_launchd_bytes // 2, os.SEEK_END)
+                    tail = fh.read()
+                tail = tail[tail.find(b"\n") + 1:]
+                with open(f, "r+b") as fh:
+                    fh.truncate(0)
+                    fh.write(tail)
+                removed += 1
+        except OSError as e:
+            logger.warning(f"   Could not trim {f}: {e}")
+    for d in sorted(Path("screenshots").glob("*/"), reverse=True):
+        with contextlib.suppress(OSError):
+            d.rmdir()  # only succeeds when empty
+    if removed:
+        logger.info(f"🧹 Cleaned up {removed} old log/screenshot file(s) (> {days} days)")
+
 # ============================================================================
 # MAIN AUTOMATION CLASS
 # ============================================================================
@@ -222,6 +273,8 @@ class GymReservation:
         self.context = self.browser.contexts[0]
         self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
         self.page.set_default_timeout(self.config.get("timeout", 30000))
+        self.api_headers = self.api_club_id = self.api_item_id = self.api_customer_id = None
+        self.page.on("request", self._capture_api_request)
         logger.info(f"{self.log_prefix}✓ Browser started")
 
     def stop(self):
@@ -376,13 +429,21 @@ class GymReservation:
             self.page.screenshot(path=str(self.screenshot_dir / "error_login.png"))
             return False
     
+    @contextlib.contextmanager
+    def _expect_api(self, endpoint: str, timeout_ms: int = 10000):
+        """Run the wrapped action and wait for the page's matching API response (instead of a fixed sleep).
+        Falls back to a 1s pause if the response never shows up."""
+        try:
+            with self.page.expect_response(lambda r: endpoint in r.url, timeout=timeout_ms):
+                yield
+        except PlaywrightTimeout:
+            logger.warning(f"{self.log_prefix}   No {endpoint} response seen, continuing")
+            time.sleep(1)
+
     def open_booking_form(self) -> bool:
         """Click 'book appointment' button to open booking form."""
         try:
             logger.info(f"{self.log_prefix}📅 Opening booking form...")
-
-            # Wait for the page to fully load
-            time.sleep(2)
 
             # Use the specific button class to avoid matching the nav menu item
             # The button has class 'at-widget-bookappointment'
@@ -390,13 +451,15 @@ class GymReservation:
 
             try:
                 self.page.wait_for_selector(button_selector, timeout=10000)
-                self.page.click(button_selector)
-            except:
+                with self._expect_api("GetBookableItemCategories"):
+                    self.page.click(button_selector)
+            except Exception:
                 # Fallback: try clicking by text, but use the button specifically
                 logger.info(f"{self.log_prefix}   Trying alternate selector...")
-                self.page.click("button:has-text('book appointment')")
+                with self._expect_api("GetBookableItemCategories"):
+                    self.page.click("button:has-text('book appointment')")
 
-            time.sleep(2)
+            self.page.wait_for_selector("select[name='clubSelect']", timeout=15000)
             self.page.screenshot(path=str(self.screenshot_dir / "04_booking_form.png"))
             logger.info(f"{self.log_prefix}✓ Booking form opened")
             return True
@@ -413,18 +476,21 @@ class GymReservation:
 
             # Select Club
             logger.info(f"{self.log_prefix}   Selecting club: {self.config['club_name']}")
-            self.page.select_option("select[name='clubSelect']", label=self.config['club_name'])
-            time.sleep(1)
+            with self._expect_api("GetBookableItemCategories"):
+                self.page.select_option("select[name='clubSelect']", label=self.config['club_name'])
+            self.page.wait_for_selector(f"select[name='bookableItemCategory'] option:has-text('{self.config['activity']}')", state="attached")
 
             # Select Activity
             logger.info(f"{self.log_prefix}   Selecting activity: {self.config['activity']}")
-            self.page.select_option("select[name='bookableItemCategory']", label=self.config['activity'])
-            time.sleep(1)
+            with self._expect_api("GetBookableItems"):
+                self.page.select_option("select[name='bookableItemCategory']", label=self.config['activity'])
+            self.page.wait_for_selector(f"select[name='bookableItem'] option:has-text('{self.config['duration']}')", state="attached")
 
             # Select Duration
             logger.info(f"{self.log_prefix}   Selecting duration: {self.config['duration']}")
-            self.page.select_option("select[name='bookableItem']", label=self.config['duration'])
-            time.sleep(1)
+            with self._expect_api("GetBookAvailability"):
+                self.page.select_option("select[name='bookableItem']", label=self.config['duration'])
+            self.page.wait_for_selector("button:has(i.fa-calendar)")
 
             self.page.screenshot(path=str(self.screenshot_dir / "05_form_filled.png"))
             logger.info(f"{self.log_prefix}✓ Booking form filled")
@@ -441,7 +507,7 @@ class GymReservation:
             logger.info(f"{self.log_prefix}📅 Navigating to date: {target_date.strftime('%A, %B %d, %Y')}")
 
             # Wait for the date display to appear
-            time.sleep(1)
+            self.page.wait_for_selector("button:has(i.fa-calendar)")
 
             # Get current displayed date and calculate days to advance
             max_clicks = 10  # Safety limit
@@ -469,7 +535,11 @@ class GymReservation:
                 # Click next day button
                 next_button = self.page.locator("button:has(i.fa-chevron-right)")
                 next_button.click()
-                time.sleep(0.5)
+                # Wait for the shown date to change (wait_for_function is blocked by the site's CSP)
+                for _ in range(60):
+                    if date_button.text_content() != date_text:
+                        break
+                    time.sleep(0.05)
                 clicks += 1
 
             self.page.screenshot(path=str(self.screenshot_dir / "06_date_selected.png"))
@@ -500,8 +570,11 @@ class GymReservation:
             if skip_slots:
                 logger.info(f"{self.log_prefix}   Skipping failed slots: {skip_slots}")
 
-            # Wait for time slots to load
-            time.sleep(2)
+            # Wait for time slots (or the "no availability" notice) to render
+            try:
+                self.page.wait_for_selector("button.at-timeSlot, div.alert-warning:has-text('no availability')", timeout=5000)
+            except PlaywrightTimeout:
+                pass
 
             # Check for "no availability" message first
             no_availability_selector = "div.alert-warning:has-text('no availability')"
@@ -526,7 +599,8 @@ class GymReservation:
 
                     try:
                         # Find the court section by its heading
-                        court_section = self.page.locator(f"div.card-time-box:has(strong:text-is('{court}'))")
+                        # Case-insensitive: the site names Court 3 "Squash court 3"
+                        court_section = self.page.locator(f"div.card-time-box:has(strong:text-matches('^\\s*{court}\\s*$', 'i'))")
 
                         if not court_section.is_visible(timeout=1000):
                             logger.info(f"{self.log_prefix}   {court} section not found")
@@ -538,8 +612,6 @@ class GymReservation:
                         if slot_button.is_visible(timeout=1000):
                             logger.info(f"{self.log_prefix}✓ Found: {time_slot} on {court}")
                             slot_button.click()
-                            time.sleep(1)
-                            self.page.screenshot(path=str(self.screenshot_dir / "07_slot_clicked.png"))
                             return slot_id
                         else:
                             logger.info(f"{self.log_prefix}   {time_slot} on {court} - not available")
@@ -568,16 +640,17 @@ class GymReservation:
             logger.info(f"{self.log_prefix}📋 Confirming booking...")
 
             # Wait for the swal2 confirmation dialog
-            self.page.wait_for_selector(".swal2-popup", timeout=5000)
-            time.sleep(1)
-
-            self.page.screenshot(path=str(self.screenshot_dir / "08_confirmation_dialog.png"))
+            self.page.wait_for_selector(".swal2-popup button.swal2-confirm", timeout=5000)
 
             # Click the BOOK button (or OK if it's an error)
             confirm_button = self.page.locator("button.swal2-confirm")
             confirm_button.click()
 
-            time.sleep(2)
+            # Wait for the result dialog instead of a fixed sleep
+            try:
+                self.page.wait_for_selector(".swal2-icon-error, .swal2-icon-success", state="visible", timeout=10000)
+            except PlaywrightTimeout:
+                logger.warning(f"{self.log_prefix}   No result dialog after 10s")
 
             # Check if an error dialog appeared
             try:
@@ -590,7 +663,7 @@ class GymReservation:
                     ok_button = self.page.locator("button.swal2-confirm")
                     if ok_button.is_visible():
                         ok_button.click()
-                        time.sleep(1)
+                        self.page.wait_for_selector(".swal2-popup", state="hidden", timeout=5000)
 
                     return "error"
             except:
@@ -605,6 +678,233 @@ class GymReservation:
             logger.error(f"{self.log_prefix}❌ Error confirming booking: {e}")
             self.page.screenshot(path=str(self.screenshot_dir / "error_confirm.png"))
             return "failure"
+
+    # ========================================================================
+    # DIRECT API - the same JSON endpoints the booking page calls.
+    # Requests run via fetch() inside the logged-in page, reusing the auth
+    # headers captured from the page's own GetBookAvailability call.
+    # ========================================================================
+
+    def _capture_api_request(self, request):
+        """Page request listener: remember auth headers and the booking item/club ids."""
+        try:
+            if "/api/Scheduling/GetBookAvailability" not in request.url:
+                return
+            headers = {k.lower(): v for k, v in request.headers.items()}
+            if "authorization" not in headers:
+                return
+            body = json.loads(request.post_data or "{}")
+            self.api_headers = {k: headers[k] for k in ("authorization", "x-customerid", "x-companyid") if k in headers}
+            self.api_headers.update({"content-type": "application/json", "accept": "application/json, text/plain, */*"})
+            self.api_club_id = body.get("ClubId")
+            self.api_item_id = body.get("ItemId")
+            self.api_customer_id = body.get("PrimaryCustomerId")
+        except Exception:
+            pass
+
+    def recover_session(self) -> bool:
+        """Get back to a logged-in booking form with fresh API headers.
+
+        Tries a fresh tab first; if the browser itself is gone, restarts Chrome.
+        """
+        # Every recovery is a fresh login; cap them so the account doesn't look like it's being hammered
+        snipe_config = self.config.get("snipe", {})
+        max_recoveries = snipe_config.get("max_recoveries", 2)
+        min_gap = timedelta(minutes=snipe_config.get("recovery_min_gap_minutes", 10))
+        now = datetime.now()
+        self._recoveries = getattr(self, "_recoveries", [])
+        if len(self._recoveries) >= max_recoveries:
+            logger.error(f"{self.log_prefix}❌ Recovery limit reached ({max_recoveries} re-logins), not logging in again")
+            return False
+        if self._recoveries and now - self._recoveries[-1] < min_gap:
+            logger.warning(f"{self.log_prefix}   Last re-login was under {min_gap.seconds // 60} min ago, waiting before another")
+            return False
+        self._recoveries.append(now)
+
+        self.api_headers = None
+        for step in ("new tab", "restart browser"):
+            try:
+                logger.info(f"{self.log_prefix}🔧 Recovering session ({step})...")
+                if step == "new tab":
+                    old_page = self.page
+                    self.page = self.context.new_page()
+                    self.page.set_default_timeout(self.config.get("timeout", 30000))
+                    self.page.on("request", self._capture_api_request)
+                    try:
+                        old_page.close(run_before_unload=False)
+                    except Exception:
+                        pass
+                else:
+                    self.stop()
+                    self.start()
+                if self.login() and self.open_booking_form() and self.fill_booking_form() and self.api_ready():
+                    logger.info(f"{self.log_prefix}✓ Session recovered")
+                    return True
+            except Exception as e:
+                logger.warning(f"{self.log_prefix}   Recovery ({step}) failed: {e}")
+        return False
+
+    def api_ready(self) -> bool:
+        return bool(getattr(self, "api_headers", None) and self.api_item_id and self.api_customer_id)
+
+    def api_post(self, path: str, payload: dict, timeout_ms: int = 8000) -> dict:
+        # Uses Playwright's HTTP client (shares the browser context's cookies) rather than fetch() in the
+        # tab, so a frozen or unresponsive page can't hang the call; the timeout is enforced either way.
+        origin = "/".join(self.config["login_url"].split("/")[:3])
+        resp = self.context.request.post(f"{origin}/{path}", data=json.dumps(payload),
+                                         headers=self.api_headers, timeout=timeout_ms)
+        text = resp.text()
+        if resp.status != 200:
+            raise RuntimeError(f"{path} returned HTTP {resp.status}: {text[:200]}")
+        return json.loads(text) if text else {}
+
+    def api_get_day_availability(self, target_date: datetime) -> list:
+        """Return (start_datetime, court_book, all_selections, price) for every open slot on target_date."""
+        day_start = target_date.replace(hour=0, minute=0, second=0, microsecond=0)
+        day_end = day_start + timedelta(days=1) - timedelta(milliseconds=1)
+        # Local wall-clock -> UTC ISO string, the format the page sends (e.g. 2026-11-02T08:00:00.000Z)
+        to_utc = lambda d: datetime.utcfromtimestamp(d.timestamp()).strftime("%Y-%m-%dT%H:%M:%S.") + f"{d.microsecond // 1000:03d}Z"
+        data = self.api_post("api/Scheduling/GetBookAvailability", {
+            "ClubId": str(self.api_club_id), "PrimaryCustomerId": self.api_customer_id, "AdditionalCustomerIds": [],
+            "ItemId": self.api_item_id, "JsonSelectedBook": "null",
+            "StartDate": to_utc(day_start), "EndDate": to_utc(day_end),
+        })
+        price = data.get("Price", 0)
+        slots = []
+        for day in data.get("Availability") or []:
+            for t in day.get("AvailableTimes") or []:
+                start = t["StartDateTime"]
+                if datetime.fromisoformat(start).date() != day_start.date():
+                    continue
+                selections = [b for group in t.get("PossibleBookSelections") or [] for b in group]
+                for book in selections:
+                    if book.get("IsAssignedResourceSelectable", True):
+                        slots.append((start, book, selections, price))
+        return slots
+
+    def api_book(self, start: str, book: dict, selections: list, price) -> dict:
+        # Mirrors bookAppointmentFromTimeslot(): the chosen court plus any non-selectable resources
+        selected = []
+        for b in [book] + [s for s in selections if not s.get("IsAssignedResourceSelectable", True)]:
+            if not any(x["Id"] == b["Id"] for x in selected):
+                selected.append(b)
+        customer_id = self.api_customer_id
+        return self.api_post("api/TransactionProcessing/BookAppointmentOnAccount", {
+            "ClubId": int(self.api_club_id), "LoggedInCustomerId": customer_id, "PrimaryCustomerId": customer_id,
+            "AdditionalCustomerIds": [], "AppointmentItemId": self.api_item_id, "SelectedBooks": selected,
+            "PackageItemId": 0, "PackageQuantity": 0, "ChangeFeeId": 0, "StartDate": start,
+            "UserDisplayedPayNowGrandTotal": price, "DisplayedAmountDueAtTimeOfService": 0, "CancellationAppointmentId": 0,
+        }, timeout_ms=15000)
+
+    def api_existing_booking(self, target_date: datetime) -> Optional[dict]:
+        """Return our existing appointment for this item on target_date, if any."""
+        day_start = target_date.replace(hour=0, minute=0, second=0, microsecond=0)
+        to_utc = lambda d: datetime.utcfromtimestamp(d.timestamp()).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        appointments = self.api_post("api/Scheduling/GetAppointmentsSchedule", {
+            "ClubId": int(self.api_club_id), "StartDate": to_utc(day_start), "EndDate": to_utc(day_start + timedelta(days=1)),
+        })
+        for appt in appointments or []:
+            if (datetime.fromisoformat(appt["StartDateTime"]).date() == day_start.date()
+                    and appt.get("ItemDescription") == self.config.get("duration")
+                    and not appt.get("CancellationDateTime")):
+                return appt
+        return None
+
+    def api_snipe(self, target_date: datetime, preferred_times: list, until: datetime,
+                  burst_at: Optional[datetime] = None, idle_poll_ms: Optional[int] = None) -> Optional[str]:
+        """Poll availability and book the best preferred slot the moment it appears.
+
+        Polls every api_poll_interval_ms near `burst_at` (3s before to 30s after) and every
+        api_idle_poll_ms otherwise, to keep request volume modest.
+        Returns the booked "time - court" string, or None if nothing was booked before `until`.
+        """
+        snipe_config = self.config.get("snipe", {})
+        fast_s = snipe_config.get("api_poll_interval_ms", 250) / 1000
+        idle_s = (idle_poll_ms or snipe_config.get("api_idle_poll_ms", 1000)) / 1000
+        burst_at = burst_at or datetime.now()
+        poll_s = fast_s
+        courts = [c.lower() for c in self.config.get("courts", [])]
+        wanted = [(t, datetime.strptime(t.strip(), "%I:%M %p").time()) for t in preferred_times]
+        failed = set()
+        announced = False
+        polls = 0
+        exhausted_logged = False
+        last_heartbeat = datetime.now()
+        consecutive_failures = 0
+
+        logger.info(f"{self.log_prefix}⚡ API mode: polling {target_date.strftime('%a %b %d')} until {until.strftime('%H:%M:%S')} "
+                    f"(every {fast_s:.2f}s around {burst_at.strftime('%H:%M:%S')}, else {idle_s:.1f}s)")
+        while datetime.now() < until:
+            polls += 1
+            in_burst = burst_at - timedelta(seconds=3) <= datetime.now() <= burst_at + timedelta(seconds=30)
+            poll_s = fast_s if in_burst else idle_s
+            try:
+                slots = self.api_get_day_availability(target_date)
+            except Exception as e:
+                consecutive_failures += 1
+                logger.warning(f"{self.log_prefix}   Availability request failed ({consecutive_failures} in a row): {e}")
+                # Expired session, or repeated failures/timeouts (page or browser unresponsive): recover
+                if "HTTP 401" in str(e) or "HTTP 403" in str(e) or consecutive_failures >= 3:
+                    if self.recover_session():
+                        consecutive_failures = 0
+                    else:
+                        if len(getattr(self, "_recoveries", [])) >= snipe_config.get("max_recoveries", 2):
+                            logger.error(f"{self.log_prefix}❌ Giving up on API mode for tonight")
+                            return None
+                        logger.error(f"{self.log_prefix}❌ Recovery not possible yet, retrying in 60s")
+                        time.sleep(60)
+                        continue
+                time.sleep(max(poll_s, 1))
+                continue
+            consecutive_failures = 0
+
+            if not slots and (datetime.now() - last_heartbeat).total_seconds() >= 30:
+                logger.info(f"{self.log_prefix}   ⏳ Still closed ({polls} polls so far)")
+                last_heartbeat = datetime.now()
+
+            if slots and not announced:
+                logger.info(f"{self.log_prefix}📣 Target day is open as of {datetime.now().strftime('%H:%M:%S.%f')[:-3]} (poll {polls})")
+                announced = True
+
+            candidates = []
+            for label, wanted_time in wanted:
+                for court in courts:
+                    for start, book, selections, price in slots:
+                        if (datetime.fromisoformat(start).time() == wanted_time and book["Name"].lower() == court
+                                and (start, book["Id"]) not in failed):
+                            candidates.append((f"{label} - {book['Name']}", start, book, selections, price))
+
+            for slot_id, start, book, selections, price in candidates:
+                logger.info(f"{self.log_prefix}⚡ Booking {slot_id} via API...")
+                try:
+                    result = self.api_book(start, book, selections, price)
+                except Exception as e:
+                    # Ambiguous: the request may have gone through. Check before firing another booking.
+                    logger.warning(f"{self.log_prefix}⚠ Booking request failed ({e}); checking whether it went through...")
+                    try:
+                        existing = self.api_existing_booking(target_date)
+                    except Exception as e2:
+                        logger.error(f"{self.log_prefix}❌ Could not verify ({e2}); stopping API mode to avoid a double booking")
+                        return None
+                    if existing:
+                        logger.info(f"{self.log_prefix}🎉 BOOKING CONFIRMED via API (found appointment {existing['Id']})")
+                        return slot_id
+                    failed.add((start, book["Id"]))
+                    continue
+                if result.get("Success"):
+                    logger.info(f"{self.log_prefix}🎉 BOOKING CONFIRMED via API (id {result.get('ResultId')})")
+                    return slot_id
+                logger.warning(f"{self.log_prefix}⚠ {slot_id} rejected: {result.get('Message')}")
+                failed.add((start, book["Id"]))
+
+            if announced and not candidates and not exhausted_logged:
+                logger.info(f"{self.log_prefix}   Day is open but no preferred slots left, still watching for cancellations")
+                exhausted_logged = True
+            # Don't let an idle sleep run into the burst window
+            until_burst = (burst_at - timedelta(seconds=3) - datetime.now()).total_seconds()
+            time.sleep(min(poll_s, until_burst) if until_burst > 0 else poll_s)
+        logger.info(f"{self.log_prefix}   API window ended after {polls} polls")
+        return None
     
     def run_booking_attempt(self) -> bool:
         """Execute a complete booking attempt (immediate, for testing)."""
@@ -672,6 +972,11 @@ class GymReservation:
         """SNIPE MODE: Precision booking at exactly midnight."""
         snipe_config = self.config.get("snipe", {})
         pre_login = snipe_config.get("pre_login_seconds", 55)
+        # Temporary earlier start (e.g. around the DST change) through a given date, inclusive
+        early = snipe_config.get("early_start") or {}
+        if early.get("until") and datetime.now().date() <= datetime.strptime(early["until"], "%Y-%m-%d").date():
+            pre_login = early.get("pre_login_seconds", pre_login)
+            logger.info(f"{self.log_prefix}⏰ Early start through {early['until']}: logging in {pre_login}s before midnight")
         pre_navigate = snipe_config.get("pre_navigate_seconds", 15)
         retry_attempts = snipe_config.get("retry_attempts", 5)
         retry_delay_ms = snipe_config.get("retry_delay_ms", 500)
@@ -722,6 +1027,34 @@ class GymReservation:
         if not self.fill_booking_form():
             return False
 
+        # Phase 2b: Direct API - poll from now (the day can open before midnight) and book instantly.
+        # Falls back to the UI flow below if the API path is unavailable or books nothing.
+        if snipe_config.get("use_api", True) and self.api_ready():
+            try:
+                existing = self.api_existing_booking(target_date)
+                if existing:
+                    logger.info(f"{self.log_prefix}✓ Already booked {existing['StartDateTime']} on {existing.get('BookedResources')}, skipping")
+                    return True
+                api_until = next_midnight + timedelta(seconds=snipe_config.get("api_fast_seconds", 180))
+                slot = self.api_snipe(target_date, preferred_times, until=api_until, burst_at=next_midnight)
+                if not slot and not self.api_existing_booking(target_date):
+                    # Day may be released late (e.g. around DST): keep watching via the API at a slower rate
+                    slow_until = next_midnight + timedelta(hours=snipe_config.get("slow_poll_hours", 6))
+                    logger.info(f"{self.log_prefix}🐢 Not open yet, API slow poll until {slow_until.strftime('%H:%M')}")
+                    slot = self.api_snipe(target_date, preferred_times, until=slow_until, burst_at=next_midnight,
+                                          idle_poll_ms=snipe_config.get("api_slow_poll_ms", 15000))
+                if slot:
+                    logger.info(f"{self.log_prefix}🎉 SUCCESS! Booked {target_date.strftime('%A %Y-%m-%d')} at {slot}")
+                    return True
+                if self.api_existing_booking(target_date):
+                    logger.info(f"{self.log_prefix}✓ Found a booking for the target day, done")
+                    return True
+                logger.warning(f"{self.log_prefix}⚠ API mode booked nothing, falling back to UI flow")
+            except Exception as e:
+                logger.error(f"{self.log_prefix}❌ API mode error ({e}), falling back to UI flow", exc_info=True)
+        else:
+            logger.warning(f"{self.log_prefix}⚠ API headers not captured, using UI flow only")
+
         # Phase 3: Wait until closer to midnight, then navigate to date
         self.wait_until(navigate_time, "NAVIGATE")
 
@@ -740,20 +1073,43 @@ class GymReservation:
 
         failed_slots = []  # Track slots that returned errors
 
-        for attempt in range(retry_attempts):
-            logger.info(f"{self.log_prefix}   Attempt {attempt + 1}/{retry_attempts}")
+        # After the fast midnight burst, keep polling slowly in case the club
+        # releases the day late (seen Oct 29-30 2026: slots opened after 00:12)
+        slow_poll_interval = snipe_config.get("slow_poll_interval_seconds", 60)
+        slow_poll_deadline = next_midnight + timedelta(hours=snipe_config.get("slow_poll_hours", 6))
+        slow_mode_logged = False
 
-            if attempt > 0:
-                # Refresh the page to get updated availability
-                logger.info(f"{self.log_prefix}   Refreshing page...")
-                self.page.reload()
-                self.page.wait_for_load_state("networkidle")
-                time.sleep(1)
-                # Re-fill the form after reload
-                self.fill_booking_form()
-                time.sleep(1)
-                self.navigate_to_date(target_date)
-                time.sleep(1)
+        attempt = 0
+        while True:
+            attempt += 1
+            slow_mode = attempt > retry_attempts
+            if slow_mode:
+                if datetime.now() >= slow_poll_deadline:
+                    break
+                if not slow_mode_logged:
+                    logger.info(f"{self.log_prefix}🐢 Fast attempts exhausted, polling every {slow_poll_interval}s until {slow_poll_deadline.strftime('%H:%M')}")
+                    slow_mode_logged = True
+                logger.info(f"{self.log_prefix}   Slow poll attempt {attempt - retry_attempts}")
+            else:
+                logger.info(f"{self.log_prefix}   Attempt {attempt}/{retry_attempts}")
+
+            if attempt > 1:
+                try:
+                    # Refresh the page to get updated availability
+                    logger.info(f"{self.log_prefix}   Refreshing page...")
+                    self.page.reload()
+                    self.page.wait_for_selector("select[name='clubSelect']", timeout=15000)
+                    # Re-fill the form after reload; re-login if the session expired
+                    if not self.fill_booking_form():
+                        logger.info(f"{self.log_prefix}   Form fill failed, re-logging in...")
+                        if not (self.login() and self.open_booking_form() and self.fill_booking_form()):
+                            time.sleep(slow_poll_interval if slow_mode else retry_delay_ms / 1000)
+                            continue
+                    self.navigate_to_date(target_date)
+                except Exception as e:
+                    logger.warning(f"{self.log_prefix}   Refresh failed: {e}")
+                    time.sleep(slow_poll_interval if slow_mode else retry_delay_ms / 1000)
+                    continue
 
             # Check for "no availability" message - slots may not be open yet
             no_availability_selector = "div.alert-warning:has-text('no availability')"
@@ -761,10 +1117,12 @@ class GymReservation:
                 no_availability = self.page.locator(no_availability_selector)
                 if no_availability.is_visible(timeout=1000):
                     logger.info(f"{self.log_prefix}   ⏳ Slots not open yet, waiting...")
-                    time.sleep(retry_delay_ms / 1000)
+                    time.sleep(slow_poll_interval if slow_mode else retry_delay_ms / 1000)
                     continue
             except:
                 pass
+
+            logger.info(f"{self.log_prefix}📣 Target day is open as of {datetime.now().strftime('%H:%M:%S')}")
 
             # Try to find and book a slot (skipping previously failed ones)
             slot = self.find_and_click_time_slot(preferred_times, skip_slots=failed_slots)
@@ -782,7 +1140,7 @@ class GymReservation:
                     # Don't count this as a full attempt - immediately try next slot
                     continue
 
-            time.sleep(retry_delay_ms / 1000)
+            time.sleep(slow_poll_interval if slow_mode else retry_delay_ms / 1000)
 
         logger.error(f"{self.log_prefix}❌ Snipe failed - no slots secured")
         self.page.screenshot(path=str(self.screenshot_dir / "snipe_failed.png"))
@@ -919,11 +1277,13 @@ def run_multi_user(users: list, headless: bool, mode: str) -> dict:
 
 def run_scheduled_snipe():
     """Run a snipe attempt for all users (called by scheduler)."""
+    rotate_log_file()
     logger.info("⏰ Scheduled snipe triggered")
     # Reload config in case it was changed
     global CONFIG, USERS
     CONFIG = load_config()
     USERS = load_users(CONFIG)
+    cleanup_old_files(CONFIG.get("log_retention_days", 7))
 
     if not USERS:
         logger.error("❌ No users configured with valid credentials")
@@ -1032,6 +1392,7 @@ Examples:
     elif args.daemon:
         daemon_time = CONFIG["snipe"].get("daemon_start_time", "23:59:00")
         logger.info(f"🤖 Starting DAEMON mode (nightly snipe at {daemon_time}) for {len(USERS)} user(s)")
+        cleanup_old_files(CONFIG.get("log_retention_days", 7))
         schedule.every().day.at(daemon_time).do(run_scheduled_snipe)
 
         days_in_advance = CONFIG.get("days_in_advance", 3)

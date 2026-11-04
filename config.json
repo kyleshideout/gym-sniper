@@ -3,65 +3,97 @@
     "name": "CLUBSPORT OF SAN RAMON",
     "login_url": "https://www.ourclublogin.com/login/500046"
   },
-
   "booking": {
     "activity": "BOOK CSSR COURT-SQUASH",
     "duration": "SQUASH 60 MIN",
     "days_in_advance": 3
   },
-
   "courts": [
     "Squash Court 1",
     "Squash Court 2",
     "Squash Court 3"
   ],
-
   "schedule": {
     "Monday": {
       "enabled": true,
-      "times": ["6:00 PM", "7:00 PM", "8:00 PM"]
+      "times": [
+        "6:00 PM",
+        "7:00 PM",
+        "8:00 PM"
+      ]
     },
     "Tuesday": {
       "enabled": true,
-      "times": ["6:00 PM", "7:00 PM", "8:00 PM"]
+      "times": [
+        "6:00 PM",
+        "7:00 PM",
+        "8:00 PM"
+      ]
     },
     "Wednesday": {
       "enabled": true,
-      "times": ["6:00 PM", "7:00 PM", "8:00 PM"]
+      "times": [
+        "6:00 PM",
+        "7:00 PM",
+        "8:00 PM"
+      ]
     },
     "Thursday": {
       "enabled": true,
-      "times": ["6:00 PM", "7:00 PM", "8:00 PM"]
+      "times": [
+        "6:00 PM",
+        "7:00 PM",
+        "8:00 PM"
+      ]
     },
     "Friday": {
       "enabled": true,
-      "times": ["6:00 PM", "7:00 PM", "8:00 PM"]
+      "times": [
+        "6:00 PM",
+        "7:00 PM",
+        "8:00 PM"
+      ]
     },
     "Saturday": {
       "enabled": true,
-      "times": ["6:00 PM", "7:00 PM", "8:00 PM"]
+      "times": [
+        "6:00 PM",
+        "7:00 PM",
+        "8:00 PM"
+      ]
     },
     "Sunday": {
       "enabled": true,
-      "times": ["11:00 AM", "10:00 AM", "12:00 PM", "9:00 AM"]
+      "times": [
+        "11:00 AM",
+        "10:00 AM",
+        "12:00 PM",
+        "9:00 AM"
+      ]
     }
   },
-
   "users": [
     {
       "id": 1,
       "name": "Suraj"
     }
   ],
-
   "snipe": {
-    "daemon_start_time": "23:59:00",
-    "pre_login_seconds": 55,
+    "daemon_start_time": "23:50:00",
+    "pre_login_seconds": 590,
     "pre_navigate_seconds": 15,
     "retry_attempts": 50,
-    "retry_delay_ms": 1000
+    "retry_delay_ms": 1000,
+    "use_api": true,
+    "api_poll_interval_ms": 250,
+    "api_idle_poll_ms": 2000,
+    "api_fast_seconds": 180,
+    "slow_poll_interval_seconds": 60,
+    "slow_poll_hours": 6,
+    "api_slow_poll_ms": 15000,
+    "max_recoveries": 2,
+    "recovery_min_gap_minutes": 10
   },
-
   "browser": {
     "headless": false,
     "slow_motion": 50,
