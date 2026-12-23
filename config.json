@@ -47,7 +47,7 @@
       ]
     },
     "Friday": {
-      "enabled": true,
+      "enabled": false,
       "times": [
         "6:00 PM",
         "7:00 PM",
